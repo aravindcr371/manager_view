@@ -15,7 +15,7 @@ SUPABASE_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJ
 supabase = create_client(SUPABASE_URL, SUPABASE_KEY)
 
 # =========================
-# Constants & Team Mapping
+# Team → Table Mapping
 # =========================
 TEAM_TABLES = {
     "Merchandising": "merch",
@@ -25,7 +25,10 @@ TEAM_TABLES = {
     "Email Marketing": "email_marketing",
 }
 
-# Metric canonical names and their column synonyms (singular/plural)
+# =========================
+# Metrics & Styling
+# =========================
+# Canonical metrics and column synonyms (singular/plural)
 METRIC_SYNONYMS = {
     "tickets": ["tickets", "ticket"],
     "banners": ["banners", "banner"],
@@ -43,6 +46,9 @@ METRIC_COLORS = {
     "codes": "#607D8B",    # blue-grey
 }
 
+# =========================
+# Calendaring
+# =========================
 PUBLIC_HOLIDAYS = {
     date(2024, 12, 25),
     date(2025, 1, 1),
@@ -62,7 +68,8 @@ def working_days_between(start: date, end: date):
     return [d.normalize() for d in days if d.weekday() < 5 and d.date() not in PUBLIC_HOLIDAYS]
 
 def fetch_team_df(team_display_name: str) -> pd.DataFrame:
-    """Fetch data for selected team and normalize columns."""
+    """Fetch data for the selected team and normalize core columns. 
+       NOTE: We do NOT create missing metric columns with zeros to avoid '0' charts."""
     table = TEAM_TABLES.get(team_display_name)
     if not table:
         return pd.DataFrame()
@@ -95,7 +102,7 @@ def fetch_team_df(team_display_name: str) -> pd.DataFrame:
         ("member", "Unspecified"),
         ("component", "Unspecified"),
         ("duration", 0),   # minutes
-        ("comments", None),
+        ("comments", ""),  # FIX: use empty string instead of None
     ]:
         if col not in df.columns:
             df[col] = default
@@ -105,22 +112,16 @@ def fetch_team_df(team_display_name: str) -> pd.DataFrame:
     df["member"] = df["member"].replace("", "Unspecified")
     df["component"] = df["component"].replace("", "Unspecified")
 
-    # Normalize metric columns to canonical names (create if missing as 0)
+    # For metrics: ONLY convert columns that actually exist; DO NOT create zero-only columns
     for canonical, synonyms in METRIC_SYNONYMS.items():
-        actual_col = None
         for syn in synonyms:
             if syn in df.columns:
-                actual_col = syn
+                df[canonical] = pd.to_numeric(df[syn], errors="coerce")  # keep NaN if no data
                 break
-        if actual_col is None:
-            # Not present -> create as 0
-            df[canonical] = 0
-        else:
-            df[canonical] = pd.to_numeric(df[actual_col], errors="coerce").fillna(0)
+        # If no synonym column found, leave metric absent (no df[canonical]) to avoid zero charts
 
-    # Ensure numeric types
-    for col in ["tickets", "banners", "skus", "pages", "codes", "duration"]:
-        df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0)
+    # Ensure numeric for duration
+    df["duration"] = pd.to_numeric(df["duration"], errors="coerce").fillna(0)
 
     df["team"] = team_display_name
     return df
@@ -128,7 +129,7 @@ def fetch_team_df(team_display_name: str) -> pd.DataFrame:
 def build_month_multi_options(df_dates: pd.Series):
     """
     Returns:
-        options: list of month labels for multi-select including 'Current Month' and 'Previous Month'
+        options: list of month labels for multiselect including 'Current Month' and 'Previous Month'
         label_to_period: dict mapping label -> pd.Period('YYYY-MM')
         default_selection: sensible default list for the multiselect
     """
@@ -190,6 +191,23 @@ def bar_with_labels(df, x_field, y_field, color,
     )
     return base + text
 
+def detect_present_metrics(filtered: pd.DataFrame):
+    """
+    Return a list of canonical metrics that:
+      - exist in filtered.columns, AND
+      - have at least one non-null and >0 value in the filtered period
+    This ensures we do NOT show charts with all zeros or derived from missing columns.
+    """
+    present = []
+    for metric in METRIC_SYNONYMS.keys():
+        if metric in filtered.columns:
+            # Convert to numeric but keep NaN; then treat >0 as present
+            series = pd.to_numeric(filtered[metric], errors="coerce")
+            # criterion: any value > 0 (ignores NaN/None)
+            if (series.dropna() > 0).any():
+                present.append(metric)
+    return present
+
 # =========================
 # UI: Tabs
 # =========================
@@ -229,42 +247,47 @@ with tab_visuals:
         if filtered.empty:
             st.info("No visuals for the selected filters.")
         else:
-            # Identify which metric columns exist (non-empty across filtered set)
-            present_metrics = []
-            for canonical in METRIC_SYNONYMS.keys():
-                if canonical in filtered.columns and pd.to_numeric(filtered[canonical], errors="coerce").fillna(0).sum() > 0:
-                    present_metrics.append(canonical)
-            # If all zeros but columns exist, still show charts (use the columns that exist)
+            # Detect metrics that truly have data in this filtered slice
+            present_metrics = detect_present_metrics(filtered)
+
             if not present_metrics:
-                present_metrics = [m for m in METRIC_SYNONYMS.keys() if m in filtered.columns]
-
-            # --- Week-wise charts for each present metric
-            st.subheader("By Week")
-            cols = st.columns(2)
-            for idx, metric in enumerate(present_metrics):
-                wk = filtered.groupby("week", dropna=False)[[metric]].sum().reset_index().sort_values("week")
-                with cols[idx % 2]:
-                    pretty = metric.capitalize()
-                    chart = bar_with_labels(
-                        wk, "week", metric, METRIC_COLORS.get(metric, "steelblue"),
-                        x_type="O", y_type="Q", x_title="Week", y_title=pretty
-                    )
-                    st.altair_chart(chart, use_container_width=True)
-
-            # --- By Component: sum of present metrics, with per-metric tooltips
-            st.subheader("By Component (Total of present metrics)")
-            agg_map = {metric: (metric, "sum") for metric in present_metrics}
-            if not agg_map:
-                st.info("No measurable metrics found for this team.")
+                st.info("No measurable metrics found for this team and period.")
             else:
-                comp_grouped = filtered.groupby("component", dropna=False).agg(**agg_map).reset_index()
+                # --- Week-wise charts for each present metric
+                st.subheader("By Week")
+                # Render charts in 2 columns for readability
+                col_count = 2
+                cols = st.columns(col_count)
+                for idx, metric in enumerate(present_metrics):
+                    wk = (
+                        filtered.assign(**{metric: pd.to_numeric(filtered[metric], errors="coerce")})
+                        .groupby("week", dropna=False)[[metric]]
+                        .sum()
+                        .reset_index()
+                        .sort_values("week")
+                    )
+                    with cols[idx % col_count]:
+                        pretty = metric.capitalize()
+                        chart = bar_with_labels(
+                            wk, "week", metric, METRIC_COLORS.get(metric, "steelblue"),
+                            x_type="O", y_type="Q", x_title="Week", y_title=pretty
+                        )
+                        st.altair_chart(chart, use_container_width=True)
+
+                # --- By Component: sum of present metrics (only those with real data)
+                st.subheader("By Component (Total of present metrics)")
+                agg_map = {metric: (metric, "sum") for metric in present_metrics}
+                comp_grouped = (
+                    filtered.assign(**{m: pd.to_numeric(filtered[m], errors="coerce") for m in present_metrics})
+                    .groupby("component", dropna=False)
+                    .agg(**agg_map)
+                    .reset_index()
+                )
+
                 comp_grouped["component"] = comp_grouped["component"].fillna("Unspecified")
                 comp_grouped.loc[comp_grouped["component"].eq(""), "component"] = "Unspecified"
 
-                # Numeric safety
-                for metric in present_metrics:
-                    comp_grouped[metric] = pd.to_numeric(comp_grouped[metric], errors="coerce").fillna(0)
-
+                # Compute total from present metrics
                 comp_grouped["total"] = comp_grouped[present_metrics].sum(axis=1)
                 comp_grouped = comp_grouped.sort_values("total", ascending=False)
 
@@ -280,7 +303,7 @@ with tab_visuals:
                     text=alt.Text("total:Q")
                 )
 
-                # Dynamic tooltips include each present metric
+                # Dynamic tooltips include each present metric only
                 tooltip_fields = [alt.Tooltip("component:N", title="Component")]
                 for metric in present_metrics:
                     pretty = metric.capitalize()
