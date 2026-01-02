@@ -68,8 +68,8 @@ def working_days_between(start: date, end: date):
     return [d.normalize() for d in days if d.weekday() < 5 and d.date() not in PUBLIC_HOLIDAYS]
 
 def fetch_team_df(team_display_name: str) -> pd.DataFrame:
-    """Fetch data for the selected team and normalize core columns. 
-       NOTE: We do NOT create missing metric columns with zeros to avoid '0' charts."""
+    """Fetch data for the selected team and normalize core columns.
+       NOTE: We DO NOT create missing metric columns with zeros to avoid 'all-zero' charts."""
     table = TEAM_TABLES.get(team_display_name)
     if not table:
         return pd.DataFrame()
@@ -102,7 +102,7 @@ def fetch_team_df(team_display_name: str) -> pd.DataFrame:
         ("member", "Unspecified"),
         ("component", "Unspecified"),
         ("duration", 0),   # minutes
-        ("comments", ""),  # FIX: use empty string instead of None
+        ("comments", ""),  # use empty string (avoid fillna(None))
     ]:
         if col not in df.columns:
             df[col] = default
@@ -112,13 +112,14 @@ def fetch_team_df(team_display_name: str) -> pd.DataFrame:
     df["member"] = df["member"].replace("", "Unspecified")
     df["component"] = df["component"].replace("", "Unspecified")
 
-    # For metrics: ONLY convert columns that actually exist; DO NOT create zero-only columns
+    # For metrics: ONLY map columns that actually exist; DO NOT create zero-only columns
     for canonical, synonyms in METRIC_SYNONYMS.items():
         for syn in synonyms:
             if syn in df.columns:
-                df[canonical] = pd.to_numeric(df[syn], errors="coerce")  # keep NaN if no data
+                # Keep NaN for missing values; convert valid numbers
+                df[canonical] = pd.to_numeric(df[syn], errors="coerce")
                 break
-        # If no synonym column found, leave metric absent (no df[canonical]) to avoid zero charts
+        # If no synonym found, leave df[canonical] absent
 
     # Ensure numeric for duration
     df["duration"] = pd.to_numeric(df["duration"], errors="coerce").fillna(0)
@@ -193,18 +194,17 @@ def bar_with_labels(df, x_field, y_field, color,
 
 def detect_present_metrics(filtered: pd.DataFrame):
     """
-    Return a list of canonical metrics that:
-      - exist in filtered.columns, AND
-      - have at least one non-null and >0 value in the filtered period
-    This ensures we do NOT show charts with all zeros or derived from missing columns.
+    Include a metric if:
+      - The canonical metric column exists in filtered.columns, AND
+      - The series has at least one non-null value in the filtered slice.
+    This avoids showing charts for metrics that are truly absent (None/missing),
+    but still allows charts where the metric exists even if values are zero.
     """
     present = []
     for metric in METRIC_SYNONYMS.keys():
         if metric in filtered.columns:
-            # Convert to numeric but keep NaN; then treat >0 as present
             series = pd.to_numeric(filtered[metric], errors="coerce")
-            # criterion: any value > 0 (ignores NaN/None)
-            if (series.dropna() > 0).any():
+            if series.notna().any():
                 present.append(metric)
     return present
 
@@ -222,18 +222,31 @@ tab_visuals, tab_util = st.tabs([
 with tab_visuals:
     st.title("Consolidated Manager View — Visuals")
 
-    # --- Controls
-    team_display = st.selectbox("Team", list(TEAM_TABLES.keys()), index=0, key="visuals_team")
-    df = fetch_team_df(team_display)
+    # --- Multi-select Teams
+    selected_teams = st.multiselect(
+        "Teams", list(TEAM_TABLES.keys()), default=["Merchandising"], key="visuals_teams"
+    )
+
+    # Fetch & combine data for selected teams
+    dfs = []
+    for team in selected_teams:
+        df_team = fetch_team_df(team)
+        if not df_team.empty:
+            dfs.append(df_team)
+
+    if dfs:
+        df = pd.concat(dfs, ignore_index=True)
+    else:
+        df = pd.DataFrame()
 
     if df.empty:
-        st.info("No data available for the selected team.")
+        st.info("No data available for the selected team(s).")
     else:
-        # Member dropdown
+        # Member dropdown across selected teams
         members = sorted([m for m in df["member"].dropna().unique()])
         member_choice = st.selectbox("Member", ["All Members"] + members, index=0, key="visuals_member")
 
-        # Month multi-select
+        # Months multi-select
         options, label_to_period, default_selection = build_month_multi_options(df["date"])
         selected_labels = st.multiselect("Months", options, default=default_selection, key="visuals_months")
 
@@ -247,15 +260,14 @@ with tab_visuals:
         if filtered.empty:
             st.info("No visuals for the selected filters.")
         else:
-            # Detect metrics that truly have data in this filtered slice
+            # Detect metrics that truly exist (column present) and have at least one non-null value
             present_metrics = detect_present_metrics(filtered)
 
             if not present_metrics:
-                st.info("No measurable metrics found for this team and period.")
+                st.info("No measurable metrics found for the selected team(s) and period.")
             else:
                 # --- Week-wise charts for each present metric
                 st.subheader("By Week")
-                # Render charts in 2 columns for readability
                 col_count = 2
                 cols = st.columns(col_count)
                 for idx, metric in enumerate(present_metrics):
@@ -274,20 +286,17 @@ with tab_visuals:
                         )
                         st.altair_chart(chart, use_container_width=True)
 
-                # --- By Component: sum of present metrics (only those with real data)
+                # --- By Component: total of present metrics (only those with real columns/data)
                 st.subheader("By Component (Total of present metrics)")
-                agg_map = {metric: (metric, "sum") for metric in present_metrics}
                 comp_grouped = (
                     filtered.assign(**{m: pd.to_numeric(filtered[m], errors="coerce") for m in present_metrics})
-                    .groupby("component", dropna=False)
-                    .agg(**agg_map)
+                    .groupby("component", dropna=False)[present_metrics]
+                    .sum()
                     .reset_index()
                 )
-
                 comp_grouped["component"] = comp_grouped["component"].fillna("Unspecified")
                 comp_grouped.loc[comp_grouped["component"].eq(""), "component"] = "Unspecified"
 
-                # Compute total from present metrics
                 comp_grouped["total"] = comp_grouped[present_metrics].sum(axis=1)
                 comp_grouped = comp_grouped.sort_values("total", ascending=False)
 
@@ -303,7 +312,6 @@ with tab_visuals:
                     text=alt.Text("total:Q")
                 )
 
-                # Dynamic tooltips include each present metric only
                 tooltip_fields = [alt.Tooltip("component:N", title="Component")]
                 for metric in present_metrics:
                     pretty = metric.capitalize()
@@ -319,12 +327,25 @@ with tab_visuals:
 with tab_util:
     st.title("Consolidated Manager View — Utilization & Occupancy")
 
-    # --- Controls
-    team_display_u = st.selectbox("Team", list(TEAM_TABLES.keys()), index=0, key="util_team")
-    df_u = fetch_team_df(team_display_u)
+    # --- Multi-select Teams
+    selected_teams_u = st.multiselect(
+        "Teams", list(TEAM_TABLES.keys()), default=["Merchandising"], key="util_teams"
+    )
+
+    # Fetch & combine data for selected teams
+    dfs_u = []
+    for team in selected_teams_u:
+        df_team_u = fetch_team_df(team)
+        if not df_team_u.empty:
+            dfs_u.append(df_team_u)
+
+    if dfs_u:
+        df_u = pd.concat(dfs_u, ignore_index=True)
+    else:
+        df_u = pd.DataFrame()
 
     if df_u.empty:
-        st.info("No data available for the selected team.")
+        st.info("No data available for the selected team(s).")
     else:
         members_u = sorted([m for m in df_u["member"].dropna().unique()])
         member_choice_u = st.selectbox("Member", ["All Members"] + members_u, index=0, key="util_member")
@@ -333,7 +354,16 @@ with tab_util:
         selected_labels_u = st.multiselect("Months", options_u, default=default_selection_u, key="util_months")
 
         # --- Baseline working days & filtered data
-        weekdays_u = get_workdays_for_selected_months(selected_labels_u, label_to_period_u)
+        weekdays_u = []
+        for lbl in selected_labels_u:
+            p = label_to_period_u.get(lbl)
+            if not p:
+                continue
+            start = date(p.year, p.month, 1)
+            end = end_of_month(p.year, p.month)
+            weekdays_u.extend(working_days_between(start, end))
+        weekdays_u = sorted(list(set(weekdays_u)))
+
         if not weekdays_u:
             st.info("No working days found for the selected months.")
         else:
@@ -414,7 +444,7 @@ with tab_util:
                 team_occ_pct = (team_occupied / team_total * 100) if team_total > 0 else 0.0
 
                 team_df = pd.DataFrame({
-                    "Team": [team_display_u],
+                    "Teams": [", ".join(selected_teams_u) if selected_teams_u else "None"],
                     "Total Hours": [round(team_total, 1)],
                     "Leave Hours": [round(team_leave, 1)],
                     "Utilized Hours": [round(team_utilized, 1)],
