@@ -391,30 +391,30 @@ with tab_util:
 
                 baseline_hours_period = len(weekdays_u) * WORKDAY_HOURS
 
-                # Member-level aggregation
-                agg = period_df.groupby("member").agg(
+                # -------- Member-level aggregation (include team) --------
+                member_team_agg = period_df.groupby(["team", "member"]).agg(
                     utilized_hours=("utilization_hours", "sum"),
                     occupied_hours=("occupancy_hours", "sum"),
                     leave_hours=("leave_hours", "sum")
                 ).reset_index()
 
-                agg["total_hours"] = baseline_hours_period - agg["leave_hours"]
+                # Baseline (same for all members in the filtered period), subtract leave
+                member_team_agg["total_hours"] = baseline_hours_period - member_team_agg["leave_hours"]
 
                 # Percentages
-                agg["utilization_%"] = (
-                    (agg["utilized_hours"] / agg["total_hours"]).where(agg["total_hours"] > 0, 0) * 100
+                member_team_agg["utilization_%"] = (
+                    (member_team_agg["utilized_hours"] / member_team_agg["total_hours"]).where(member_team_agg["total_hours"] > 0, 0) * 100
                 ).round(1)
-                agg["occupancy_%"] = (
-                    (agg["occupied_hours"] / agg["total_hours"]).where(agg["total_hours"] > 0, 0) * 100
+                member_team_agg["occupancy_%"] = (
+                    (member_team_agg["occupied_hours"] / member_team_agg["total_hours"]).where(member_team_agg["total_hours"] > 0, 0) * 100
                 ).round(1)
 
                 # Rounding & labeling
-                agg["utilized_hours"] = agg["utilized_hours"].round(1)
-                agg["occupied_hours"] = agg["occupied_hours"].round(1)
-                agg["leave_hours"] = agg["leave_hours"].round(1)
-                agg["total_hours"] = agg["total_hours"].round(1)
+                for c in ["utilized_hours", "occupied_hours", "leave_hours", "total_hours"]:
+                    member_team_agg[c] = member_team_agg[c].round(1)
 
-                merged_stats = agg.rename(columns={
+                merged_member_stats = member_team_agg.rename(columns={
+                    "team": "Team",
                     "member": "Name",
                     "total_hours": "Total Hours",
                     "leave_hours": "Leave Hours",
@@ -424,39 +424,60 @@ with tab_util:
                     "occupancy_%": "Occupancy %"
                 })
 
-                # Show only selected member if not All
+                # Filter to selected member if needed
                 if member_choice_u != "All Members":
-                    merged_stats = merged_stats[merged_stats["Name"] == member_choice_u]
+                    merged_member_stats = merged_member_stats[merged_member_stats["Name"] == member_choice_u]
 
-                st.subheader("Member Utilization & Occupancy")
+                st.subheader("Member Utilization & Occupancy (by Team)")
                 st.dataframe(
-                    merged_stats[["Name", "Total Hours", "Leave Hours", "Utilized Hours", "Occupied Hours", "Utilization %", "Occupancy %"]],
+                    merged_member_stats[["Team", "Name", "Total Hours", "Leave Hours", "Utilized Hours", "Occupied Hours", "Utilization %", "Occupancy %"]],
                     use_container_width=True
                 )
 
-                # Team totals (across filtered set)
-                team_total = float(merged_stats["Total Hours"].sum())
-                team_leave = float(merged_stats["Leave Hours"].sum())
-                team_utilized = float(merged_stats["Utilized Hours"].sum())
-                team_occupied = float(merged_stats["Occupied Hours"].sum())
+                # -------- Team-wise totals --------
+                team_totals = merged_member_stats.groupby("Team").agg(
+                    Total_Hours=("Total Hours", "sum"),
+                    Leave_Hours=("Leave Hours", "sum"),
+                    Utilized_Hours=("Utilized Hours", "sum"),
+                    Occupied_Hours=("Occupied Hours", "sum"),
+                ).reset_index()
 
-                team_util_pct = (team_utilized / team_total * 100) if team_total > 0 else 0.0
-                team_occ_pct = (team_occupied / team_total * 100) if team_total > 0 else 0.0
+                team_totals["Utilization %"] = (team_totals["Utilized_Hours"] / team_totals["Total_Hours"]).where(team_totals["Total_Hours"] > 0, 0) * 100
+                team_totals["Occupancy %"] = (team_totals["Occupied_Hours"] / team_totals["Total_Hours"]).where(team_totals["Total_Hours"] > 0, 0) * 100
 
-                team_df = pd.DataFrame({
+                # Round nicely
+                for c in ["Total_Hours", "Leave_Hours", "Utilized_Hours", "Occupied_Hours", "Utilization %", "Occupancy %"]:
+                    team_totals[c] = team_totals[c].round(1)
+
+                st.subheader("Team Utilization & Occupancy — Individual Teams")
+                st.dataframe(
+                    team_totals[["Team", "Total_Hours", "Leave_Hours", "Utilized_Hours", "Occupied_Hours", "Utilization %", "Occupancy %"]],
+                    use_container_width=True
+                )
+
+                # -------- Overall totals across selected teams --------
+                overall_total_hours = float(team_totals["Total_Hours"].sum())
+                overall_leave_hours = float(team_totals["Leave_Hours"].sum())
+                overall_utilized_hours = float(team_totals["Utilized_Hours"].sum())
+                overall_occupied_hours = float(team_totals["Occupied_Hours"].sum())
+
+                overall_util_pct = (overall_utilized_hours / overall_total_hours * 100) if overall_total_hours > 0 else 0.0
+                overall_occ_pct = (overall_occupied_hours / overall_total_hours * 100) if overall_total_hours > 0 else 0.0
+
+                overall_df = pd.DataFrame({
                     "Teams": [", ".join(selected_teams_u) if selected_teams_u else "None"],
-                    "Total Hours": [round(team_total, 1)],
-                    "Leave Hours": [round(team_leave, 1)],
-                    "Utilized Hours": [round(team_utilized, 1)],
-                    "Occupied Hours": [round(team_occupied, 1)],
-                    "Utilization %": [round(team_util_pct, 1)],
-                    "Occupancy %": [round(team_occ_pct, 1)]
+                    "Total Hours": [round(overall_total_hours, 1)],
+                    "Leave Hours": [round(overall_leave_hours, 1)],
+                    "Utilized Hours": [round(overall_utilized_hours, 1)],
+                    "Occupied Hours": [round(overall_occupied_hours, 1)],
+                    "Utilization %": [round(overall_util_pct, 1)],
+                    "Occupancy %": [round(overall_occ_pct, 1)]
                 })
 
-                st.subheader("Team Utilization & Occupancy")
-                st.dataframe(team_df, use_container_width=True)
+                st.subheader("Team Utilization & Occupancy — Overall Total (Selected Teams)")
+                st.dataframe(overall_df, use_container_width=True)
 
-                # Utilization by Component × Member
+                # -------- Utilization by Component × Member --------
                 st.subheader("Utilization by Component × Member")
                 util_df = period_df[~period_df["component"].isin(["Break", "Leave"])].copy()
 
